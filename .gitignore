@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# VulnHawk output
+vulnhawk-report/
+*.report.json
+*.report.html
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# graphify (per user rule: not committed unless asked)
+graphify-out/
