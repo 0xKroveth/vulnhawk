@@ -8,6 +8,7 @@ class so the corresponding check has something to detect.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 import threading
 import time
@@ -32,21 +33,29 @@ class VulnHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/":
+            # Reflect any Origin header -> vulnerable CORS.
+            origin = self.headers.get("Origin")
+            extra = {}
+            if origin:
+                extra["Access-Control-Allow-Origin"] = origin
+                extra["Access-Control-Allow-Credentials"] = "true"
             self._send(200, """
                 <html><body>
+                  <!-- Internal host: 10.0.0.5 -->
                   <a href="/search?q=hello">search</a>
                   <a href="/item?id=1">item</a>
                   <a href="/file?name=readme.txt">file</a>
                   <a href="/go?url=/home">go</a>
                   <a href="/ping?host=localhost">ping</a>
                   <a href="/user?id=1">user</a>
+                  <a href="/greet?name=guest">greet</a>
                   <form action="/login" method="post">
                     <input name="user"><input name="pass">
                   </form>
                   <form action="/upload" method="post" enctype="multipart/form-data">
                     <input type="file" name="avatar"><input name="submit">
                   </form>
-                </body></html>""", set_cookie=True)
+                </body></html>""", set_cookie=True, extra_headers=extra)
 
         elif path == "/search":  # reflected XSS
             q = qs.get("q", [""])[0]
@@ -88,18 +97,40 @@ class VulnHandler(BaseHTTPRequestHandler):
             else:
                 self._send(200, "<html>user profile: full record here padded padded</html>")
 
+        elif path == "/greet":  # SSTI (arithmetic evaluated server-side)
+            name = qs.get("name", [""])[0]
+            m = re.search(r"(\d+)\s*\*\s*(\d+)", name)
+            if m:
+                name = str(int(m.group(1)) * int(m.group(2)))
+            self._send(200, f"<html>Hello {name}</html>")
+
         elif path == "/.env":  # info disclosure
             self._send(200, "SECRET_KEY=exposed")
 
         else:
             self._send(404, "not found")
 
-    def _send(self, code: int, body: str, set_cookie: bool = False):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        data = parse_qs(self.rfile.read(length).decode())
+        if self.path == "/login":
+            user = data.get("user", [""])[0]
+            if "'" in user or '"' in user:          # error-based SQLi on POST field
+                self._send(200, "<html>You have an error in your SQL syntax; near</html>")
+            else:                                     # reflected XSS on POST field
+                self._send(200, f"<html>Welcome {user}</html>")
+        else:
+            self._send(200, "<html>ok</html>")
+
+    def _send(self, code: int, body: str, set_cookie: bool = False,
+              extra_headers: dict | None = None):
         self.send_response(code)
         self.send_header("Content-Type", "text/html")
         self.send_header("Server", "TestServer/1.2.3")
         if set_cookie:
             self.send_header("Set-Cookie", "session=abc123")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body.encode())
 

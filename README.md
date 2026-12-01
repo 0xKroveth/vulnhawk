@@ -17,19 +17,24 @@ GitHub: https://github.com/0xKroveth
 
 ## Features
 
+All active checks test **both GET query parameters and form fields (GET/POST)**,
+discovered by the crawler — not just the query string.
+
 | Check | Type | What it finds |
 |-------|------|---------------|
-| `security-headers`    | passive | Missing/weak CSP, HSTS, X-Frame-Options, etc. |
-| `cookie-flags`        | passive | Cookies lacking Secure / HttpOnly / SameSite |
-| `info-disclosure`     | passive | Version banners, exposed `.git`, `.env`, backups |
+| `security-headers`    | passive | Missing **and weak** CSP, HSTS, framing, nosniff, Referrer/Permissions-Policy |
+| `cookie-flags`        | passive | Missing Secure/HttpOnly/SameSite; SameSite=None without Secure; session-cookie bump |
+| `info-disclosure`     | passive | Version banners, exposed `.git`/`.env`/backups/keys, stack traces, private IPs, `robots.txt` |
 | `csrf`                | passive | POST forms with no anti-CSRF token |
 | `file-upload`         | passive | Upload endpoints needing server-side validation |
-| `sql-injection`       | active  | Error-based SQLi in GET parameters |
-| `blind-sql-injection` | active  | Boolean- and time-based blind SQLi |
-| `reflected-xss`       | active  | Parameters reflected into HTML without encoding |
-| `path-traversal`      | active  | Path traversal / local file inclusion |
-| `open-redirect`       | active  | Parameters that redirect to an external host |
-| `command-injection`   | active  | Time-based OS command injection |
+| `sql-injection`       | active  | Error-based SQLi (many DB engines, multiple probes) |
+| `blind-sql-injection` | active  | Boolean- (confirmed) and time-based blind SQLi |
+| `reflected-xss`       | active  | Multi-context reflection: HTML, attribute, else encoded |
+| `path-traversal`      | active  | Traversal / LFI (encoded, Windows, `/proc/self/environ`) |
+| `open-redirect`       | active  | Header- and body-based redirects to an external host |
+| `command-injection`   | active  | Time-based OS command injection (multi-separator) |
+| `cors`                | active  | Reflected-Origin / wildcard-with-credentials CORS misconfig |
+| `ssti`                | active  | Server-side template injection (arithmetic evaluation) |
 
 ### Interactive dashboard
 

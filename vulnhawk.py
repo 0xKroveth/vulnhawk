@@ -282,46 +282,156 @@ class Crawler:
 
 
 # ----------------------------------------------------------------------
+#  Injection points  (GET query params AND form fields -> POST/GET)
+# ----------------------------------------------------------------------
+@dataclass
+class InjectionPoint:
+    url: str                       # request URL (no query for forms/base path)
+    param: str                     # the field we mutate
+    method: str                    # "get" or "post"
+    base_params: dict              # other params/fields held constant
+
+    def label(self, value: str | None = None) -> str:
+        if self.method == "post":
+            return f"{self.url} [POST '{self.param}']"
+        params = dict(self.base_params)
+        if value is not None:
+            params[self.param] = value
+            return self.url + "?" + urlencode(params)
+        return self.url
+
+
+def build_points(crawl: CrawlResult) -> list[InjectionPoint]:
+    points: list[InjectionPoint] = []
+    seen: set = set()
+    for url, params in crawl.param_urls.items():
+        parsed = urlparse(url)
+        existing = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        for p in params:
+            key = ("get", base, p)
+            if key in seen:
+                continue
+            seen.add(key)
+            others = {k: v for k, v in existing.items() if k != p}
+            points.append(InjectionPoint(base, p, "get", others))
+    for form in crawl.forms:
+        for p in form.inputs:
+            if p in form.file_inputs:
+                continue
+            key = (form.method, form.action, p)
+            if key in seen:
+                continue
+            seen.add(key)
+            others = {n: "vh" for n in form.inputs
+                      if n != p and n not in form.file_inputs}
+            points.append(InjectionPoint(form.action, p, form.method, others))
+    return points
+
+
+def send(client: HttpClient, point: InjectionPoint, value: str, **kw):
+    if point.method == "post":
+        data = dict(point.base_params)
+        data[point.param] = value
+        return client.request("POST", point.url, data=data, **kw)
+    params = dict(point.base_params)
+    params[point.param] = value
+    url = point.url + ("?" + urlencode(params) if params else "")
+    return client.get(url, **kw)
+
+
+# ----------------------------------------------------------------------
 #  Checks
 # ----------------------------------------------------------------------
 class Check:
     name = "check"
 
-    def __init__(self, client: HttpClient, target: Target, crawl: CrawlResult) -> None:
+    def __init__(self, client: HttpClient, target: Target, crawl: CrawlResult,
+                 points: list[InjectionPoint] | None = None) -> None:
         self.client, self.target, self.crawl = client, target, crawl
+        self.points = points or []
 
     def run(self) -> Iterator[Finding]:
         raise NotImplementedError
 
 
-_SEC_HEADERS = {
-    "content-security-policy": (Severity.MEDIUM, "Define a Content-Security-Policy."),
-    "strict-transport-security": (Severity.MEDIUM, "Send HSTS to force HTTPS."),
-    "x-frame-options": (Severity.LOW, "Set X-Frame-Options: DENY (clickjacking)."),
-    "x-content-type-options": (Severity.LOW, "Set X-Content-Type-Options: nosniff."),
-    "referrer-policy": (Severity.INFO, "Set Referrer-Policy to limit URL leakage."),
-}
-
-
 class SecurityHeaders(Check):
+    """Presence AND quality of HTTP security headers."""
     name = "security-headers"
 
     def run(self) -> Iterator[Finding]:
         resp = self.client.get(self.target.base_url)
         if resp is None:
             return
-        present = {k.lower() for k in resp.headers}
-        for h, (sev, rem) in _SEC_HEADERS.items():
-            if h not in present:
-                yield Finding(self.name, f"Missing security header: {h}", sev,
-                              self.target.base_url, f"The response does not set {h}.",
-                              remediation=rem,
-                              references=["https://owasp.org/www-project-secure-headers/"])
+        h = {k.lower(): v for k, v in resp.headers.items()}
+        u = self.target.base_url
+        ref = ["https://owasp.org/www-project-secure-headers/"]
+
+        csp = h.get("content-security-policy")
+        if not csp:
+            yield Finding(self.name, "Missing security header: Content-Security-Policy",
+                          Severity.MEDIUM, u, "No CSP: no defence-in-depth against XSS.",
+                          remediation="Add a restrictive Content-Security-Policy.",
+                          references=ref)
+        else:
+            weak = [t for t in ("unsafe-inline", "unsafe-eval") if t in csp.lower()]
+            if "default-src *" in csp.lower() or "script-src *" in csp.lower():
+                weak.append("wildcard source")
+            if weak:
+                yield Finding(self.name, "Weak Content-Security-Policy",
+                              Severity.LOW, u,
+                              f"CSP present but permissive ({', '.join(weak)}).",
+                              evidence=f"CSP: {csp[:160]}",
+                              remediation="Remove unsafe-inline/unsafe-eval and wildcards.",
+                              references=ref)
+
+        if self.target.scheme == "https":
+            hsts = h.get("strict-transport-security")
+            if not hsts:
+                yield Finding(self.name, "Missing security header: Strict-Transport-Security",
+                              Severity.MEDIUM, u, "No HSTS: downgrade/SSL-strip risk.",
+                              remediation="Send HSTS with a long max-age.", references=ref)
+            else:
+                m = re.search(r"max-age=(\d+)", hsts)
+                age = int(m.group(1)) if m else 0
+                issues = []
+                if age < 15552000:
+                    issues.append("max-age < 180 days")
+                if "includesubdomains" not in hsts.lower():
+                    issues.append("no includeSubDomains")
+                if issues:
+                    yield Finding(self.name, "Weak HSTS policy", Severity.LOW, u,
+                                  f"HSTS present but weak ({', '.join(issues)}).",
+                                  evidence=f"HSTS: {hsts}",
+                                  remediation="Use max-age>=31536000; includeSubDomains.",
+                                  references=ref)
+
+        frame_ancestors = csp and "frame-ancestors" in csp.lower()
+        if "x-frame-options" not in h and not frame_ancestors:
+            yield Finding(self.name, "Missing clickjacking protection", Severity.LOW, u,
+                          "No X-Frame-Options and no CSP frame-ancestors.",
+                          remediation="Set X-Frame-Options: DENY or CSP frame-ancestors.",
+                          references=ref)
+        if "x-content-type-options" not in h:
+            yield Finding(self.name, "Missing security header: X-Content-Type-Options",
+                          Severity.LOW, u, "No nosniff: MIME-sniffing risk.",
+                          remediation="Set X-Content-Type-Options: nosniff.", references=ref)
+        if "referrer-policy" not in h:
+            yield Finding(self.name, "Missing security header: Referrer-Policy",
+                          Severity.INFO, u, "No Referrer-Policy: URL data may leak.",
+                          remediation="Set a Referrer-Policy.", references=ref)
+        if "permissions-policy" not in h:
+            yield Finding(self.name, "Missing security header: Permissions-Policy",
+                          Severity.INFO, u, "No Permissions-Policy on powerful features.",
+                          remediation="Restrict features via Permissions-Policy.",
+                          references=ref)
         if self.target.scheme == "http":
-            yield Finding(self.name, "Site served over plaintext HTTP", Severity.MEDIUM,
-                          self.target.base_url,
+            yield Finding(self.name, "Site served over plaintext HTTP", Severity.MEDIUM, u,
                           "Traffic is not encrypted; credentials/cookies can be sniffed.",
                           remediation="Serve over HTTPS and redirect HTTP to HTTPS.")
+
+
+_SESSION_HINTS = ("sess", "sid", "auth", "token", "jwt", "login")
 
 
 class CookieFlags(Check):
@@ -332,7 +442,9 @@ class CookieFlags(Check):
         if resp is None:
             return
         for c in resp.cookies:
-            flags = {k.lower() for k in c._rest.keys()}
+            flags = {k.lower(): v for k, v in c._rest.items()}
+            samesite = (flags.get("samesite") or "").lower()
+            is_session = any(x in c.name.lower() for x in _SESSION_HINTS)
             missing = []
             if not c.secure and self.target.scheme == "https":
                 missing.append("Secure")
@@ -340,24 +452,62 @@ class CookieFlags(Check):
                 missing.append("HttpOnly")
             if "samesite" not in flags:
                 missing.append("SameSite")
+            sev = Severity.MEDIUM if is_session and missing else Severity.LOW
             if missing:
                 yield Finding(self.name,
                               f"Cookie '{c.name}' missing flags: {', '.join(missing)}",
-                              Severity.LOW, self.target.base_url,
-                              f"Cookie '{c.name}' set without {', '.join(missing)}.",
+                              sev, self.target.base_url,
+                              f"Cookie '{c.name}'"
+                              + (" (looks like a session cookie)" if is_session else "")
+                              + f" is set without {', '.join(missing)}.",
                               evidence=f"Set-Cookie: {c.name}=...",
                               remediation="Add HttpOnly, Secure and SameSite.")
+            if samesite == "none" and not c.secure:
+                yield Finding(self.name, f"Cookie '{c.name}' SameSite=None without Secure",
+                              Severity.MEDIUM, self.target.base_url,
+                              "SameSite=None requires Secure; browsers may reject it and "
+                              "it is sent cross-site in cleartext.",
+                              remediation="Set Secure whenever SameSite=None.")
 
 
-_VER_HEADERS = ("server", "x-powered-by", "x-aspnet-version")
+_VER_HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-generator")
 _SENSITIVE = {
-    "/.git/HEAD": ("Exposed .git directory", Severity.HIGH),
+    "/.git/HEAD": ("Exposed .git repository", Severity.HIGH),
+    "/.git/config": ("Exposed .git config", Severity.HIGH),
     "/.env": ("Exposed .env file", Severity.CRITICAL),
+    "/.env.local": ("Exposed .env.local file", Severity.CRITICAL),
     "/.svn/entries": ("Exposed .svn directory", Severity.HIGH),
-    "/backup.zip": ("Publicly accessible backup archive", Severity.HIGH),
+    "/.hg/requires": ("Exposed Mercurial repository", Severity.HIGH),
     "/.DS_Store": ("Exposed .DS_Store", Severity.LOW),
+    "/backup.zip": ("Publicly accessible backup archive", Severity.HIGH),
+    "/backup.tar.gz": ("Publicly accessible backup archive", Severity.HIGH),
+    "/dump.sql": ("Exposed SQL dump", Severity.HIGH),
+    "/database.sql": ("Exposed SQL dump", Severity.HIGH),
+    "/wp-config.php.bak": ("Exposed WordPress config backup", Severity.CRITICAL),
+    "/config.php.bak": ("Exposed config backup", Severity.HIGH),
+    "/web.config": ("Exposed web.config", Severity.MEDIUM),
     "/phpinfo.php": ("Exposed phpinfo() page", Severity.MEDIUM),
+    "/info.php": ("Exposed phpinfo() page", Severity.MEDIUM),
+    "/server-status": ("Exposed Apache server-status", Severity.MEDIUM),
+    "/actuator/env": ("Exposed Spring Boot actuator env", Severity.HIGH),
+    "/swagger.json": ("Exposed API spec (Swagger)", Severity.LOW),
+    "/openapi.json": ("Exposed API spec (OpenAPI)", Severity.LOW),
+    "/.aws/credentials": ("Exposed AWS credentials", Severity.CRITICAL),
+    "/.ssh/id_rsa": ("Exposed SSH private key", Severity.CRITICAL),
 }
+
+_BODY_PATTERNS = [
+    (re.compile(r"Traceback \(most recent call last\)|Fatal error:|"
+                r"Warning:.*on line \d+|Exception in thread|at [\w.$]+\([\w.]+:\d+\)"),
+     "Stack trace / error output disclosed", Severity.LOW),
+    (re.compile(r"\b(10|127)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
+                r"\b192\.168\.\d{1,3}\.\d{1,3}\b|"
+                r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"),
+     "Internal/private IP address disclosed", Severity.INFO),
+    (re.compile(r"AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35}|"
+                r"sk_live_[0-9A-Za-z]{20,}|xox[baprs]-[0-9A-Za-z\-]{10,}"),
+     "Hard-coded API key / secret disclosed", Severity.HIGH),
+]
 
 
 class InfoDisclosure(Check):
@@ -366,14 +516,31 @@ class InfoDisclosure(Check):
     def run(self) -> Iterator[Finding]:
         resp = self.client.get(self.target.base_url)
         if resp is not None:
-            for h in _VER_HEADERS:
-                v = resp.headers.get(h)
+            for hh in _VER_HEADERS:
+                v = resp.headers.get(hh)
                 if v and any(ch.isdigit() for ch in v):
-                    yield Finding(self.name, f"Version disclosed in '{h}' header",
+                    yield Finding(self.name, f"Version disclosed in '{hh}' header",
                                   Severity.INFO, self.target.base_url,
-                                  f"The {h} header reveals a software version.",
-                                  evidence=f"{h}: {v}",
+                                  f"The {hh} header reveals a software version.",
+                                  evidence=f"{hh}: {v}",
                                   remediation="Suppress or genericize version banners.")
+            for pat, title, sev in _BODY_PATTERNS:
+                m = pat.search(resp.text)
+                if m:
+                    yield Finding(self.name, title, sev, self.target.base_url,
+                                  "Sensitive data pattern found in the response body.",
+                                  evidence=f"Matched: {m.group(0)[:60]!r}",
+                                  remediation="Remove debug output / secrets from responses.")
+        robots = self.client.get(self.target.base_url + "/robots.txt")
+        if robots is not None and robots.status_code == 200:
+            disallowed = re.findall(r"(?im)^\s*Disallow:\s*(\S+)", robots.text)
+            if disallowed:
+                yield Finding(self.name, "robots.txt reveals hidden paths", Severity.INFO,
+                              self.target.base_url + "/robots.txt",
+                              "robots.txt lists paths the owner wants hidden.",
+                              evidence="Disallow: " + ", ".join(disallowed[:8]),
+                              remediation="Do not rely on robots.txt to hide sensitive "
+                                          "paths; protect them with auth.")
         for path, (title, sev) in _SENSITIVE.items():
             url = self.target.base_url + path
             r = self.client.get(url)
@@ -381,7 +548,7 @@ class InfoDisclosure(Check):
                 yield Finding(self.name, title, sev, url,
                               f"The path {path} is publicly reachable and returns 200.",
                               evidence=f"GET {path} -> 200 ({len(r.content)} bytes)",
-                              remediation="Remove the file from the web root.")
+                              remediation="Remove the file from the web root or require auth.")
 
 
 _CSRF_HINTS = ("csrf", "token", "authenticity", "nonce", "_token", "xsrf")
@@ -399,7 +566,8 @@ class Csrf(Check):
                               Severity.MEDIUM, form.action,
                               "A state-changing form has no recognisable CSRF token.",
                               evidence=f"action={form.action} inputs={form.inputs}",
-                              remediation="Add a per-request CSRF token; set SameSite.")
+                              remediation="Add a per-request CSRF token; set SameSite.",
+                              references=["https://owasp.org/www-community/attacks/csrf"])
 
 
 class FileUpload(Check):
@@ -414,231 +582,353 @@ class FileUpload(Check):
                               "Form accepts uploads; weak validation may allow web shells.",
                               evidence=f"action={form.action} file={form.file_inputs}",
                               remediation="Validate type by content, store outside web "
-                                          "root, rename on save, cap size.")
+                                          "root, rename on save, cap size.",
+                              references=["https://owasp.org/www-community/vulnerabilities/"
+                                          "Unrestricted_File_Upload"])
 
 
+# Error signatures across many database engines.
 _SQL_ERRORS = re.compile("|".join([
-    r"you have an error in your sql syntax", r"warning:\s+mysql",
+    r"you have an error in your sql syntax", r"warning:\s*mysqli?",
+    r"valid mysql result", r"mysqlclient\.", r"com\.mysql\.jdbc",
     r"unclosed quotation mark after the character string",
-    r"quoted string not properly terminated", r"pg_query\(\)",
-    r"sqlite3?::", r"org\.hibernate\.exception", r"ora-\d{5}",
-    r"microsoft ole db provider for sql server",
+    r"quoted string not properly terminated", r"microsoft ole db provider for sql server",
+    r"odbc sql server driver", r"sqlserver jdbc driver", r"system\.data\.sqlclient",
+    r"pg_query\(\)", r"pg_exec\(\)", r"postgresql.*error", r"psql:",
+    r"sqlite3?::", r"sqlite_error", r"sqlite3\.operationalerror",
+    r"org\.hibernate\.exception", r"ora-\d{5}", r"oracle.*driver",
+    r"db2 sql error", r"sybase message", r"sqlstate\[\w+\]",
 ]), re.IGNORECASE)
+# Probes likely to break SQL string/numeric contexts.
+_SQL_PROBES = ["'", "\"", "')", "';", "\\", "1'\"`"]
 
 
 class SqlInjection(Check):
     name = "sql-injection"
 
     def run(self) -> Iterator[Finding]:
-        for url, params in self.crawl.param_urls.items():
-            base = self.client.get(url)
+        for pt in self.points:
+            base = send(self.client, pt, "vh")
             base_text = base.text.lower() if base is not None else ""
-            for p in params:
-                r = self.client.get(mutate_param(url, p, "'"))
+            for probe in _SQL_PROBES:
+                r = send(self.client, pt, probe)
                 if r is None:
                     continue
                 m = _SQL_ERRORS.search(r.text)
                 if m and m.group(0).lower() not in base_text:
-                    yield Finding(self.name, f"Possible SQL injection in '{p}'",
-                                  Severity.HIGH, mutate_param(url, p, "'"),
-                                  f"Injecting a quote into '{p}' triggered a DB error.",
+                    yield Finding(self.name, f"Possible SQL injection in '{pt.param}'",
+                                  Severity.HIGH, pt.label(probe),
+                                  f"Injecting {probe!r} into '{pt.param}' triggered a DB "
+                                  "error.",
                                   evidence=f"Matched signature: {m.group(0)!r}",
                                   remediation="Use parameterised queries.",
                                   references=["https://owasp.org/www-community/attacks/"
                                               "SQL_Injection"])
+                    break
 
 
 _BOOL_PAIRS = [("' AND '1'='1", "' AND '1'='2"),
                ("\" AND \"1\"=\"1", "\" AND \"1\"=\"2"),
-               (" AND 1=1", " AND 1=2")]
+               (" AND 1=1", " AND 1=2"),
+               (") AND (1=1", ") AND (1=2")]
 _SQL_DELAY = 4
 _SQL_MARGIN = _SQL_DELAY - 1.5
 _TIME_PAYLOADS = [f"' AND SLEEP({_SQL_DELAY})-- -", f"'||pg_sleep({_SQL_DELAY})--",
-                  f"'; WAITFOR DELAY '0:0:{_SQL_DELAY}'-- -", f" AND SLEEP({_SQL_DELAY})"]
+                  f"'; WAITFOR DELAY '0:0:{_SQL_DELAY}'-- -", f" AND SLEEP({_SQL_DELAY})",
+                  f"\" AND SLEEP({_SQL_DELAY})-- -"]
 
 
 class BlindSqlInjection(Check):
     name = "blind-sql-injection"
 
     def run(self) -> Iterator[Finding]:
-        for url, params in self.crawl.param_urls.items():
-            for p in params:
-                f = self._boolean(url, p) or self._time(url, p)
-                if f:
-                    yield f
+        for pt in self.points:
+            f = self._boolean(pt) or self._time(pt)
+            if f:
+                yield f
 
-    def _boolean(self, url: str, p: str):
-        base = self.client.get(mutate_param(url, p, "1"))
+    def _boolean(self, pt: InjectionPoint):
+        base = send(self.client, pt, "1")
         if base is None:
             return None
         bl = len(base.text)
         for tp, fp in _BOOL_PAIRS:
-            t = self.client.get(mutate_param(url, p, "1" + tp))
-            fa = self.client.get(mutate_param(url, p, "1" + fp))
+            t = send(self.client, pt, "1" + tp)
+            fa = send(self.client, pt, "1" + fp)
             if t is None or fa is None:
                 continue
             tl, fl = len(t.text), len(fa.text)
             if abs(tl - bl) <= max(16, bl * 0.05) and abs(fl - tl) > max(16, tl * 0.10):
-                return Finding(self.name, f"Possible boolean-based blind SQLi in '{p}'",
-                               Severity.HIGH, mutate_param(url, p, "1" + tp),
-                               f"'{p}' changes the response based on a true/false SQL "
-                               "condition.",
+                # Confirm: a second TRUE should again match the baseline length.
+                t2 = send(self.client, pt, "1" + tp)
+                if t2 is None or abs(len(t2.text) - bl) > max(16, bl * 0.05):
+                    continue
+                return Finding(self.name, f"Possible boolean-based blind SQLi in '{pt.param}'",
+                               Severity.HIGH, pt.label("1" + tp),
+                               f"'{pt.param}' changes the response based on a true/false "
+                               "SQL condition.",
                                evidence=f"base={bl} true={tl} false={fl}",
                                remediation="Use parameterised queries.",
                                references=["https://owasp.org/www-community/attacks/"
                                            "Blind_SQL_Injection"])
         return None
 
-    def _time(self, url: str, p: str):
-        base = self.client.get(mutate_param(url, p, "1"))
+    def _time(self, pt: InjectionPoint):
+        base = send(self.client, pt, "1")
         if base is None:
             return None
         baseline = base.elapsed.total_seconds()
         for payload in _TIME_PAYLOADS:
-            r = self.client.get(mutate_param(url, p, "1" + payload))
+            r = send(self.client, pt, "1" + payload)
             if r is None:
                 continue
             el = r.elapsed.total_seconds()
             if el >= baseline + _SQL_MARGIN:
-                return Finding(self.name, f"Possible time-based blind SQLi in '{p}'",
-                               Severity.HIGH, mutate_param(url, p, "1" + payload),
-                               f"A SQL sleep in '{p}' delayed the response by "
+                return Finding(self.name, f"Possible time-based blind SQLi in '{pt.param}'",
+                               Severity.HIGH, pt.label("1" + payload),
+                               f"A SQL sleep in '{pt.param}' delayed the response by "
                                f"~{el - baseline:.1f}s.",
                                evidence=f"baseline {baseline:.1f}s vs {el:.1f}s {payload!r}",
                                remediation="Use parameterised queries.")
         return None
 
 
-_XSS_MARKER = "vhXSS9173"
-_XSS_PROBE = f"<{_XSS_MARKER}>"
+_XSS_MARK = "vhx8431"
+_XSS_HTML = f"<{_XSS_MARK}>"
+_XSS_ATTR = f'{_XSS_MARK}"x'
 
 
 class ReflectedXss(Check):
+    """Multi-context reflection detection: HTML, attribute, else encoded."""
     name = "reflected-xss"
 
     def run(self) -> Iterator[Finding]:
-        for url, params in self.crawl.param_urls.items():
-            for p in params:
-                r = self.client.get(mutate_param(url, p, _XSS_PROBE))
-                if r is not None and _XSS_PROBE in r.text:
-                    yield Finding(self.name, f"Reflected input without encoding in '{p}'",
-                                  Severity.HIGH, mutate_param(url, p, _XSS_PROBE),
-                                  f"'{p}' is reflected with angle brackets intact.",
-                                  evidence=f"Reflected marker {_XSS_PROBE!r} in body.",
-                                  remediation="Context-aware output encoding + CSP.",
-                                  references=["https://owasp.org/www-community/attacks/"
-                                              "xss/"])
+        for pt in self.points:
+            r = send(self.client, pt, _XSS_HTML)
+            if r is None:
+                continue
+            body = r.text
+            if _XSS_HTML in body:
+                yield Finding(self.name, f"Reflected XSS (HTML context) in '{pt.param}'",
+                              Severity.HIGH, pt.label(_XSS_HTML),
+                              f"'{pt.param}' is reflected with angle brackets intact, so "
+                              "a script tag could be injected.",
+                              evidence=f"Reflected {_XSS_HTML!r} unencoded.",
+                              remediation="Context-aware output encoding + CSP.",
+                              references=["https://owasp.org/www-community/attacks/xss/"])
+                continue
+            r2 = send(self.client, pt, _XSS_ATTR)
+            if r2 is not None and _XSS_ATTR in r2.text:
+                yield Finding(self.name, f"Reflected XSS (attribute context) in '{pt.param}'",
+                              Severity.MEDIUM, pt.label(_XSS_ATTR),
+                              f"'{pt.param}' is reflected with the double-quote intact, "
+                              "allowing an attribute/handler breakout.",
+                              evidence=f"Reflected {_XSS_ATTR!r} unencoded.",
+                              remediation="HTML-attribute encode untrusted data; add CSP.",
+                              references=["https://owasp.org/www-community/attacks/xss/"])
+            elif _XSS_MARK in body:
+                yield Finding(self.name, f"User input reflected in '{pt.param}'",
+                              Severity.INFO, pt.label(_XSS_HTML),
+                              f"'{pt.param}' is reflected (currently encoded). Worth "
+                              "reviewing if the output context changes.",
+                              evidence=f"Marker {_XSS_MARK!r} reflected (encoded).",
+                              remediation="Keep context-aware output encoding.")
 
 
-_LFI_PAYLOADS = ["../../../../../../etc/passwd",
-                 "....//....//....//....//etc/passwd",
-                 "../../../../../../windows/win.ini"]
+_LFI_PAYLOADS = [
+    "../../../../../../etc/passwd",
+    "....//....//....//....//....//etc/passwd",
+    "..%2f..%2f..%2f..%2f..%2f..%2fetc%2fpasswd",
+    "%2e%2e%2f%2e%2e%2f%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+    "/etc/passwd",
+    "..\\..\\..\\..\\..\\..\\windows\\win.ini",
+    "../../../../../../proc/self/environ",
+]
 _LFI_SIGS = [re.compile(r"root:.*:0:0:", re.I),
-             re.compile(r"\[(fonts|extensions)\]", re.I)]
+             re.compile(r"\[(fonts|extensions)\]", re.I),
+             re.compile(r"(HTTP_USER_AGENT=|PATH=/)", re.I)]
 
 
 class PathTraversal(Check):
     name = "path-traversal"
 
     def run(self) -> Iterator[Finding]:
-        for url, params in self.crawl.param_urls.items():
-            for p in params:
-                done = False
-                for payload in _LFI_PAYLOADS:
-                    if done:
+        for pt in self.points:
+            done = False
+            for payload in _LFI_PAYLOADS:
+                if done:
+                    break
+                r = send(self.client, pt, payload)
+                if r is None:
+                    continue
+                for sig in _LFI_SIGS:
+                    m = sig.search(r.text)
+                    if m:
+                        done = True
+                        yield Finding(self.name, f"Possible path traversal in '{pt.param}'",
+                                      Severity.HIGH, pt.label(payload),
+                                      f"A traversal payload in '{pt.param}' returned a "
+                                      "system file.",
+                                      evidence=f"Matched: {m.group(0)!r}",
+                                      remediation="Canonicalise paths, reject '..', use an "
+                                                  "allow-list.",
+                                      references=["https://owasp.org/www-community/attacks/"
+                                                  "Path_Traversal"])
                         break
-                    r = self.client.get(mutate_param(url, p, payload))
-                    if r is None:
-                        continue
-                    for sig in _LFI_SIGS:
-                        m = sig.search(r.text)
-                        if m:
-                            done = True
-                            yield Finding(self.name,
-                                          f"Possible path traversal in '{p}'",
-                                          Severity.HIGH, mutate_param(url, p, payload),
-                                          f"A traversal payload in '{p}' returned a "
-                                          "system file.",
-                                          evidence=f"Matched: {m.group(0)!r}",
-                                          remediation="Canonicalise paths, reject '..', "
-                                                      "use an allow-list.",
-                                          references=["https://owasp.org/www-community/"
-                                                      "attacks/Path_Traversal"])
-                            break
 
 
 _REDIR_HINTS = ("url", "next", "return", "returnurl", "redirect", "dest",
-                "destination", "continue", "goto", "r", "u")
+                "destination", "continue", "goto", "r", "u", "to", "target")
 _REDIR_SENTINEL = "vulnhawk-redirect-canary.example"
+_REDIR_PAYLOADS = [f"https://{_REDIR_SENTINEL}/", f"//{_REDIR_SENTINEL}/",
+                   f"https:/{_REDIR_SENTINEL}/", f"/\\{_REDIR_SENTINEL}/"]
 
 
 class OpenRedirect(Check):
     name = "open-redirect"
 
     def run(self) -> Iterator[Finding]:
-        for url, params in self.crawl.param_urls.items():
-            for p in params:
-                if not self._candidate(url, p):
-                    continue
-                payload = f"https://{_REDIR_SENTINEL}/"
-                r = self.client.get(mutate_param(url, p, payload), allow_redirects=False)
-                if r is None or r.status_code not in (301, 302, 303, 307, 308):
+        for pt in self.points:
+            if not self._candidate(pt):
+                continue
+            for payload in _REDIR_PAYLOADS:
+                r = send(self.client, pt, payload, allow_redirects=False)
+                if r is None:
                     continue
                 loc = r.headers.get("Location", "")
-                if _REDIR_SENTINEL in urlparse(loc).netloc:
-                    yield Finding(self.name, f"Open redirect via '{p}'", Severity.MEDIUM,
-                                  mutate_param(url, p, payload),
-                                  f"'{p}' controls the redirect target (phishing risk).",
+                if r.status_code in (301, 302, 303, 307, 308) and \
+                        _REDIR_SENTINEL in urlparse(loc).netloc:
+                    yield Finding(self.name, f"Open redirect via '{pt.param}'",
+                                  Severity.MEDIUM, pt.label(payload),
+                                  f"'{pt.param}' controls the redirect target "
+                                  "(phishing / token theft).",
                                   evidence=f"HTTP {r.status_code}, Location: {loc}",
-                                  remediation="Redirect only to an allow-list of paths.")
+                                  remediation="Redirect only to an allow-list of paths.",
+                                  references=["https://owasp.org/www-project-web-security-"
+                                              "testing-guide/"])
+                    break
+                # Meta-refresh / JS based redirect in the body.
+                if r.status_code == 200 and _REDIR_SENTINEL in r.text and \
+                        re.search(r"(http-equiv=['\"]?refresh|location\s*=)", r.text, re.I):
+                    yield Finding(self.name, f"Client-side open redirect via '{pt.param}'",
+                                  Severity.MEDIUM, pt.label(payload),
+                                  f"'{pt.param}' is placed into a meta-refresh or JS "
+                                  "redirect to an external host.",
+                                  evidence=f"Sentinel host reflected into a redirect.",
+                                  remediation="Validate redirect targets against an "
+                                              "allow-list.")
+                    break
 
-    def _candidate(self, url: str, p: str) -> bool:
-        if p.lower() in _REDIR_HINTS:
+    def _candidate(self, pt: InjectionPoint) -> bool:
+        if pt.param.lower() in _REDIR_HINTS:
             return True
-        v = parse_qs(urlparse(url).query).get(p, [""])[0]
-        return v.startswith(("http://", "https://", "//", "/"))
+        v = pt.base_params.get(pt.param, "")
+        return str(v).startswith(("http://", "https://", "//", "/"))
 
 
 _CMD_DELAY = 4
 _CMD_MARGIN = _CMD_DELAY - 1.5
 _CMD_PAYLOADS = [f"; sleep {_CMD_DELAY}", f"| sleep {_CMD_DELAY}",
                  f"& sleep {_CMD_DELAY}", f"`sleep {_CMD_DELAY}`",
-                 f"$(sleep {_CMD_DELAY})", f"& ping -n {_CMD_DELAY + 1} 127.0.0.1"]
+                 f"$(sleep {_CMD_DELAY})", f"%0asleep {_CMD_DELAY}",
+                 f"& ping -n {_CMD_DELAY + 1} 127.0.0.1"]
 
 
 class CommandInjection(Check):
     name = "command-injection"
 
     def run(self) -> Iterator[Finding]:
-        for url, params in self.crawl.param_urls.items():
-            for p in params:
-                base = self._timed(mutate_param(url, p, "vulnhawk"))
-                if base is None:
-                    continue
-                for payload in _CMD_PAYLOADS:
-                    el = self._timed(mutate_param(url, p, "vulnhawk" + payload))
-                    if el is not None and el >= base + _CMD_MARGIN:
-                        yield Finding(self.name,
-                                      f"Possible command injection in '{p}'",
-                                      Severity.CRITICAL,
-                                      mutate_param(url, p, "vulnhawk" + payload),
-                                      f"A timed command in '{p}' delayed the response by "
-                                      f"~{el - base:.1f}s (reaches an OS shell).",
-                                      evidence=f"base {base:.1f}s vs {el:.1f}s {payload!r}",
-                                      remediation="Never pass input to a shell; use arg "
-                                                  "arrays + allow-list.",
-                                      references=["https://owasp.org/www-community/"
-                                                  "attacks/Command_Injection"])
-                        break
+        for pt in self.points:
+            base = self._timed(pt, "vulnhawk")
+            if base is None:
+                continue
+            for payload in _CMD_PAYLOADS:
+                el = self._timed(pt, "vulnhawk" + payload)
+                if el is not None and el >= base + _CMD_MARGIN:
+                    yield Finding(self.name, f"Possible command injection in '{pt.param}'",
+                                  Severity.CRITICAL, pt.label("vulnhawk" + payload),
+                                  f"A timed command in '{pt.param}' delayed the response "
+                                  f"by ~{el - base:.1f}s (reaches an OS shell).",
+                                  evidence=f"base {base:.1f}s vs {el:.1f}s {payload!r}",
+                                  remediation="Never pass input to a shell; use arg arrays "
+                                              "+ allow-list.",
+                                  references=["https://owasp.org/www-community/attacks/"
+                                              "Command_Injection"])
+                    break
 
-    def _timed(self, url: str):
-        r = self.client.get(url)
+    def _timed(self, pt: InjectionPoint, value: str):
+        r = send(self.client, pt, value)
         return None if r is None else r.elapsed.total_seconds()
+
+
+_CORS_ORIGIN = "https://vulnhawk-cors.evil.example"
+
+
+class Cors(Check):
+    """Cross-Origin Resource Sharing misconfiguration."""
+    name = "cors"
+
+    def run(self) -> Iterator[Finding]:
+        r = self.client.get(self.target.base_url, headers={"Origin": _CORS_ORIGIN})
+        if r is None:
+            return
+        acao = r.headers.get("Access-Control-Allow-Origin")
+        acac = (r.headers.get("Access-Control-Allow-Credentials") or "").lower() == "true"
+        if acao == _CORS_ORIGIN:
+            sev = Severity.HIGH if acac else Severity.MEDIUM
+            yield Finding(self.name, "CORS reflects arbitrary Origin", sev,
+                          self.target.base_url,
+                          "The server reflects any Origin into "
+                          "Access-Control-Allow-Origin"
+                          + (" with credentials allowed" if acac else "")
+                          + ", so a malicious site can read responses.",
+                          evidence=f"Origin: {_CORS_ORIGIN} -> ACAO: {acao}, "
+                                   f"credentials: {acac}",
+                          remediation="Reflect only an allow-list of trusted origins; "
+                                      "never combine a reflected origin with credentials.",
+                          references=["https://owasp.org/www-community/attacks/CORS_"
+                                      "OriginHeaderScrutiny"])
+        elif acao == "*" and acac:
+            yield Finding(self.name, "CORS wildcard with credentials", Severity.MEDIUM,
+                          self.target.base_url,
+                          "ACAO '*' together with credentials is invalid and risky.",
+                          evidence=f"ACAO: * credentials: true",
+                          remediation="Do not use '*' with credentials.")
+
+
+_SSTI_RESULT = "1787569"   # 1337*1337, unlikely to occur by chance
+_SSTI_PAYLOADS = [f"{{{{1337*1337}}}}", "${1337*1337}", "#{1337*1337}",
+                  "<%= 1337*1337 %>", "{1337*1337}"]
+
+
+class Ssti(Check):
+    """Server-side template injection via arithmetic evaluation."""
+    name = "ssti"
+
+    def run(self) -> Iterator[Finding]:
+        for pt in self.points:
+            base = send(self.client, pt, "vh")
+            if base is not None and _SSTI_RESULT in base.text:
+                continue  # result already present -> would be a false positive
+            for payload in _SSTI_PAYLOADS:
+                r = send(self.client, pt, payload)
+                if r is not None and _SSTI_RESULT in r.text:
+                    yield Finding(self.name,
+                                  f"Possible server-side template injection in '{pt.param}'",
+                                  Severity.HIGH, pt.label(payload),
+                                  f"A template expression in '{pt.param}' was evaluated "
+                                  f"server-side ({payload} -> {_SSTI_RESULT}).",
+                                  evidence=f"{payload!r} evaluated to {_SSTI_RESULT}",
+                                  remediation="Never render user input as a template; use "
+                                              "a sandboxed engine and pass data as context.",
+                                  references=["https://owasp.org/www-project-web-security-"
+                                              "testing-guide/"])
+                    break
 
 
 PASSIVE = [SecurityHeaders, CookieFlags, InfoDisclosure, Csrf, FileUpload]
 ACTIVE_CHECKS = [SqlInjection, BlindSqlInjection, ReflectedXss, PathTraversal,
-                 OpenRedirect, CommandInjection]
+                 OpenRedirect, CommandInjection, Cors, Ssti]
 
 
 # ----------------------------------------------------------------------
@@ -655,12 +945,14 @@ class ScanResult:
 def scan(client: HttpClient, target: Target, checks: list[type]) -> ScanResult:
     console.print(f"[dim]  Crawling {target.base_url} ...[/]")
     crawl = Crawler(client, target).crawl()
+    points = build_points(crawl)
     console.print(f"[dim]  {len(crawl.pages)} pages, {len(crawl.param_urls)} "
-                  f"param URLs, {len(crawl.forms)} forms.[/]")
+                  f"param URLs, {len(crawl.forms)} forms, "
+                  f"{len(points)} injection points.[/]")
     findings: list[Finding] = []
     for cls in checks:
         console.print(f"[dim]  Running: {cls.name}[/]")
-        findings.extend(cls(client, target, crawl).run())
+        findings.extend(cls(client, target, crawl, points).run())
     findings.sort(key=lambda f: f.severity, reverse=True)
     return ScanResult(target, crawl, findings, client.request_count)
 
