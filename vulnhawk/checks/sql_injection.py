@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from .base import Check
+from ._util import mutate_param
 from ..core.findings import Finding, Severity
 
 # Signatures of a database complaining about broken syntax.
@@ -47,7 +47,7 @@ class SqlInjectionCheck(Check):
             baseline_text = baseline.text.lower() if baseline is not None else ""
 
             for param in params:
-                mutated = self._mutate(url, param, PROBE)
+                mutated = mutate_param(url, param, PROBE)
                 resp = self.client.get(mutated)
                 if resp is None:
                     continue
@@ -67,11 +67,3 @@ class SqlInjectionCheck(Check):
                                     "never build SQL by string concatenation.",
                         references=["https://owasp.org/www-community/attacks/SQL_Injection"],
                     )
-
-    @staticmethod
-    def _mutate(url: str, param: str, value: str) -> str:
-        parts = urlparse(url)
-        query = parse_qs(parts.query)
-        query[param] = [value]
-        new_query = urlencode(query, doseq=True)
-        return urlunparse(parts._replace(query=new_query))

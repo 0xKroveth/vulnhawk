@@ -12,9 +12,9 @@ reflection path exists rather than delivering a working exploit.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from .base import Check
+from ._util import mutate_param
 from ..core.findings import Finding, Severity
 
 # Unique token so we know the reflection came from us, plus raw markup that
@@ -30,7 +30,7 @@ class ReflectedXssCheck(Check):
     def run(self) -> Iterator[Finding]:
         for url, params in self.crawl.param_urls.items():
             for param in params:
-                mutated = self._mutate(url, param, PROBE)
+                mutated = mutate_param(url, param, PROBE)
                 resp = self.client.get(mutated)
                 if resp is None:
                     continue
@@ -50,11 +50,3 @@ class ReflectedXssCheck(Check):
                                     "untrusted data) and a restrictive CSP.",
                         references=["https://owasp.org/www-community/attacks/xss/"],
                     )
-
-    @staticmethod
-    def _mutate(url: str, param: str, value: str) -> str:
-        parts = urlparse(url)
-        query = parse_qs(parts.query)
-        query[param] = [value]
-        new_query = urlencode(query, doseq=True)
-        return urlunparse(parts._replace(query=new_query))

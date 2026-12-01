@@ -2,13 +2,14 @@
 
 Keeping every request behind one client lets us enforce a global delay
 (low-and-slow is polite and avoids hammering a target) and a consistent
-User-Agent and timeout.
+User-Agent and timeout. It also carries authentication state (custom headers
+and cookies) so the scanner can be pointed at pages behind a login.
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import requests
 
@@ -19,9 +20,12 @@ from .. import __version__
 class ClientConfig:
     delay: float = 0.3          # seconds between requests
     timeout: float = 10.0
-    max_retries: int = 1
     verify_tls: bool = True
     user_agent: str = f"VulnHawk/{__version__} (+authorized-testing)"
+    # Authentication: extra headers (e.g. Authorization) and cookies applied
+    # to every request so authenticated areas can be scanned.
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
 
 
 class HttpClient:
@@ -29,6 +33,8 @@ class HttpClient:
         self.config = config or ClientConfig()
         self.session = requests.Session()
         self.session.headers["User-Agent"] = self.config.user_agent
+        self.session.headers.update(self.config.headers)
+        self.session.cookies.update(self.config.cookies)
         self._last_request = 0.0
         self.request_count = 0
 

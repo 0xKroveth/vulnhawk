@@ -24,6 +24,8 @@ class Form:
     action: str
     method: str                       # "get" or "post"
     inputs: list[str] = field(default_factory=list)
+    # Names of <input type="file"> fields, for the file-upload check.
+    file_inputs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -86,10 +88,17 @@ class Crawler:
             if not self.target.in_scope(action):
                 continue
             method = (form.get("method") or "get").lower()
-            names = [
-                inp.get("name")
-                for inp in form.find_all(("input", "textarea", "select"))
-                if inp.get("name")
-            ]
+            names = []
+            file_inputs = []
+            for inp in form.find_all(("input", "textarea", "select")):
+                name = inp.get("name")
+                if not name:
+                    continue
+                names.append(name)
+                if inp.name == "input" and (inp.get("type") or "").lower() == "file":
+                    file_inputs.append(name)
             if names:
-                result.forms.append(Form(action=action, method=method, inputs=names))
+                result.forms.append(
+                    Form(action=action, method=method, inputs=names,
+                         file_inputs=file_inputs)
+                )

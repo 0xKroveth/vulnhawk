@@ -1,11 +1,14 @@
-# VulnHawk
+# VulnHawk — by 0xKroveth
 
 A modular web vulnerability scanner for **authorized** security testing, written
 in Python. It crawls a target, runs a set of OWASP-aligned checks, and produces
-a graded report in the terminal, as HTML, and as JSON (CI-friendly).
+a graded report in the terminal, an **interactive dashboard**, HTML, and JSON.
 
-Built as a learning and portfolio project to demonstrate practical AppSec
-knowledge: crawling, passive/active testing, finding triage, and reporting.
+Built as a portfolio project to demonstrate practical AppSec knowledge:
+crawling, authenticated scanning, passive/active testing, blind-injection
+detection, finding triage, and reporting.
+
+GitHub: https://github.com/0xKroveth
 
 > **Legal notice.** VulnHawk sends HTTP requests to the host you point it at.
 > Scanning systems you do not own or have **written permission** to test may be
@@ -16,12 +19,33 @@ knowledge: crawling, passive/active testing, finding triage, and reporting.
 
 | Check | Type | What it finds |
 |-------|------|---------------|
-| `security-headers` | passive | Missing/weak CSP, HSTS, X-Frame-Options, etc. |
-| `cookie-flags`     | passive | Cookies lacking Secure / HttpOnly / SameSite |
-| `info-disclosure`  | passive | Version banners, exposed `.git`, `.env`, backups |
-| `csrf`             | passive | POST forms with no anti-CSRF token |
-| `sql-injection`    | active  | Error-based SQLi in GET parameters |
-| `reflected-xss`    | active  | Parameters reflected into HTML without encoding |
+| `security-headers`    | passive | Missing/weak CSP, HSTS, X-Frame-Options, etc. |
+| `cookie-flags`        | passive | Cookies lacking Secure / HttpOnly / SameSite |
+| `info-disclosure`     | passive | Version banners, exposed `.git`, `.env`, backups |
+| `csrf`                | passive | POST forms with no anti-CSRF token |
+| `file-upload`         | passive | Upload endpoints needing server-side validation |
+| `sql-injection`       | active  | Error-based SQLi in GET parameters |
+| `blind-sql-injection` | active  | Boolean- and time-based blind SQLi |
+| `reflected-xss`       | active  | Parameters reflected into HTML without encoding |
+| `path-traversal`      | active  | Path traversal / local file inclusion |
+| `open-redirect`       | active  | Parameters that redirect to an external host |
+| `command-injection`   | active  | Time-based OS command injection |
+
+### Interactive dashboard
+
+After a scan, VulnHawk opens a full-screen terminal dashboard (built on `rich`,
+no extra dependency) to browse findings: arrow keys to move, `Enter` to expand
+details, `1`–`5` to filter by severity, `a` for all, `q` to quit. It is skipped
+automatically when output is piped or not a TTY, and with `--no-dashboard`.
+
+### Authenticated scanning
+
+Point the scanner at pages behind a login with custom headers/cookies:
+
+```bash
+vulnhawk https://app.example --auth-bearer "$TOKEN"
+vulnhawk https://app.example --header "X-API-Key: abc" --cookie "session=xyz"
+```
 
 Safety is built in, not bolted on:
 
@@ -55,7 +79,7 @@ vulnhawk http://localhost:8080 --active
 vulnhawk http://localhost:8080 --only security-headers
 
 # CI mode: assert authorization, fail the build on High+ findings
-vulnhawk http://localhost:8080 --active --i-am-authorized --fail-on high
+vulnhawk http://localhost:8080 --active --i-am-authorized --fail-on high --no-dashboard
 ```
 
 Reports are written to `./vulnhawk-report/` as `report.html` and `report.json`.
@@ -70,6 +94,10 @@ Reports are written to `./vulnhawk-report/` as `report.html` and `report.json`.
 | `--max-depth N` | 3 | Crawl depth cap |
 | `--delay S` | 0.3 | Seconds between requests |
 | `--insecure` | off | Skip TLS verification |
+| `--header "N: V"` | — | Extra request header, repeatable (auth) |
+| `--cookie "n=v"` | — | Request cookie, repeatable (auth) |
+| `--auth-bearer TOKEN` | — | Shortcut for a Bearer Authorization header |
+| `--no-dashboard` | off | Skip the interactive dashboard |
 | `--fail-on SEV` | — | Non-zero exit at/above severity (CI gate) |
 
 ## Architecture
@@ -78,7 +106,7 @@ Reports are written to `./vulnhawk-report/` as `report.html` and `report.json`.
 vulnhawk/
 ├── core/       target + scope, HTTP client, crawler, scanner, finding model
 ├── checks/     one module per check, registered in registry.py
-├── report/     JSON + HTML rendering
+├── report/     JSON + HTML rendering + interactive terminal dashboard
 └── cli.py      argument parsing and the authorization gate
 ```
 

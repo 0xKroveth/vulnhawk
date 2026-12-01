@@ -1,14 +1,18 @@
 """End-to-end: scan the vulnerable fixture server and assert on findings."""
 
+import pytest
+
 from vulnhawk.core.http import HttpClient, ClientConfig
 from vulnhawk.core.target import Target
 from vulnhawk.core.scanner import Scanner
 from vulnhawk.checks import registry
+from vulnhawk.checks import command_injection, blind_sql_injection
 from vulnhawk.report.reporter import to_json, to_html
 
 
-def _scan(url, checks):
-    client = HttpClient(ClientConfig(delay=0.0))
+def _scan(url, checks, headers=None, cookies=None):
+    client = HttpClient(ClientConfig(delay=0.0, headers=headers or {},
+                                     cookies=cookies or {}))
     target = Target.from_url(url)
     return Scanner(client, target, checks, max_pages=20, max_depth=2).run()
 
@@ -43,6 +47,40 @@ def test_flags_missing_security_headers(live_server):
 def test_flags_csrf_on_post_form(live_server):
     result = _scan(live_server, [registry.BY_NAME["csrf"]])
     assert any("CSRF" in f.title for f in result.findings)
+
+
+def test_detects_path_traversal(live_server):
+    result = _scan(live_server, [registry.BY_NAME["path-traversal"]])
+    assert any("path traversal" in f.title.lower() for f in result.findings)
+
+
+def test_detects_open_redirect(live_server):
+    result = _scan(live_server, [registry.BY_NAME["open-redirect"]])
+    assert any("open redirect" in f.title.lower() for f in result.findings)
+
+
+def test_detects_file_upload_form(live_server):
+    result = _scan(live_server, [registry.BY_NAME["file-upload"]])
+    assert any("file upload" in f.title.lower() for f in result.findings)
+
+
+def test_detects_boolean_blind_sqli(live_server):
+    result = _scan(live_server, [registry.BY_NAME["blind-sql-injection"]])
+    assert any("blind sqli" in f.title.lower() for f in result.findings)
+
+
+def test_detects_command_injection_time_based(live_server, monkeypatch):
+    # Shrink the detection margin so the fixture's short sleep trips it quickly.
+    monkeypatch.setattr(command_injection, "MARGIN", 1.0)
+    result = _scan(live_server, [registry.BY_NAME["command-injection"]])
+    assert any("command injection" in f.title.lower() for f in result.findings)
+
+
+def test_authenticated_scan_sends_headers(live_server):
+    # Header/cookie plumbing should not break a scan.
+    result = _scan(live_server, registry.PASSIVE,
+                   headers={"Authorization": "Bearer t"}, cookies={"sid": "x"})
+    assert result.requests_sent > 0
 
 
 def test_reports_render(live_server):

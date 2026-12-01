@@ -21,8 +21,30 @@ from .core.scanner import Scanner
 from .core.findings import Severity, grade
 from .checks import registry
 from .report.reporter import write_reports
+from .report.dashboard import run_dashboard
 
 console = Console()
+
+# Hawk shown while the scanner is working.
+HAWK = r"""
+⠤⣤⣤⣤⣄⣀⣀⣀⣀⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣠⣤⠤⠤⠴⠶⠶⠶⠶
+⢠⣤⣤⡄⣤⣤⣤⠄⣀⠉⣉⣙⠒⠤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⠴⠘⣉⢡⣤⡤⠐⣶⡆⢶⠀⣶⣶⡦
+⣄⢻⣿⣧⠻⠇⠋⠀⠋⠀⢘⣿⢳⣦⣌⠳⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠞⣡⣴⣧⠻⣄⢸⣿⣿⡟⢁⡻⣸⣿⡿⠁
+⠈⠃⠙⢿⣧⣙⠶⣿⣿⡷⢘⣡⣿⣿⣿⣷⣄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣾⣿⣿⣿⣷⣝⡳⠶⠶⠾⣛⣵⡿⠋⠀⠀
+⠀⠀⠀⠀⠉⠻⣿⣶⠂⠘⠛⠛⠛⢛⡛⠋⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠉⠉⠛⠀⠉⠒⠛⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⣿⡇⠀⠀⠀⠀⠀⢸⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⣿⡇⠀⠀⠀⠀⠀⣾⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⣿⡇⠀⠀⠀⠀⠀⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢻⡁⠀⠀⠀⠀⠀⢸⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠘⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+"""
+
+# Branding
+ACCENT = "#a855f7"          # purple accent used across banner, grade and prompts
+AUTHOR = "0xKroveth"
+GITHUB = "https://github.com/0xKroveth"
 
 BANNER = r"""
  __     __    _       _   _                  _
@@ -59,16 +81,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Seconds between requests (be polite).")
     p.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout.")
     p.add_argument("--insecure", action="store_true", help="Do not verify TLS certs.")
+    p.add_argument("--header", metavar="H", action="append", default=[],
+                   help="Extra request header 'Name: Value' (repeatable). "
+                        "Use for authenticated scans.")
+    p.add_argument("--cookie", metavar="C", action="append", default=[],
+                   help="Request cookie 'name=value' (repeatable).")
+    p.add_argument("--auth-bearer", metavar="TOKEN",
+                   help="Shortcut for --header 'Authorization: Bearer TOKEN'.")
     p.add_argument("--out", type=Path, default=Path("vulnhawk-report"),
                    help="Output directory for reports.")
     p.add_argument("--fail-on", choices=[s.name.lower() for s in Severity],
                    help="Exit non-zero if a finding at/above this severity is found.")
+    p.add_argument("--no-dashboard", action="store_true",
+                   help="Skip the interactive terminal dashboard (table only).")
     p.add_argument("--version", action="version", version=f"VulnHawk {__version__}")
     return p
 
 
 def confirm_authorization(target: Target, assumed: bool) -> bool:
-    console.print(f"[bold cyan]{BANNER}[/]")
+    console.print(f"[bold {ACCENT}]{BANNER}[/]")
+    console.print(f"[{ACCENT}]      web vulnerability scanner · by {AUTHOR}[/]")
+    console.print(f"[dim]      {GITHUB}[/]\n")
     console.print(f"[yellow]{AUTHORIZATION_NOTICE}[/]\n")
     console.print(f"Target: [bold]{target.base_url}[/]\n")
     if assumed:
@@ -81,6 +114,27 @@ def confirm_authorization(target: Target, assumed: bool) -> bool:
     except (EOFError, KeyboardInterrupt):
         return False
     return answer == "i am authorized"
+
+
+def parse_auth(args) -> tuple[dict[str, str], dict[str, str]]:
+    headers: dict[str, str] = {}
+    for raw in args.header:
+        if ":" not in raw:
+            console.print(f"[red]Invalid --header (expected 'Name: Value'): {raw}[/]")
+            sys.exit(2)
+        name, _, value = raw.partition(":")
+        headers[name.strip()] = value.strip()
+    if args.auth_bearer:
+        headers["Authorization"] = f"Bearer {args.auth_bearer}"
+
+    cookies: dict[str, str] = {}
+    for raw in args.cookie:
+        if "=" not in raw:
+            console.print(f"[red]Invalid --cookie (expected 'name=value'): {raw}[/]")
+            sys.exit(2)
+        name, _, value = raw.partition("=")
+        cookies[name.strip()] = value.strip()
+    return headers, cookies
 
 
 def select_checks(args) -> list[type]:
@@ -112,7 +166,7 @@ def print_summary(result) -> None:
         console.print(table)
     else:
         console.print("[green]No findings from the selected checks.[/]")
-    console.print(f"\nGrade: [bold]{grade(result.findings)}[/]  "
+    console.print(f"\nGrade: [bold {ACCENT}]{grade(result.findings)}[/]  "
                   f"({len(result.findings)} findings, "
                   f"{result.requests_sent} requests sent)")
 
@@ -130,16 +184,23 @@ def main(argv: list[str] | None = None) -> int:
         console.print("[red]Authorization not confirmed. Aborting.[/]")
         return 1
 
+    headers, cookies = parse_auth(args)
     client = HttpClient(ClientConfig(
         delay=args.delay,
         timeout=args.timeout,
         verify_tls=not args.insecure,
+        headers=headers,
+        cookies=cookies,
     ))
+    if headers or cookies:
+        console.print(f"[dim]Authenticated scan: {len(headers)} header(s), "
+                      f"{len(cookies)} cookie(s) set.[/]")
     checks = select_checks(args)
     scanner = Scanner(client, target, checks,
                       max_pages=args.max_pages, max_depth=args.max_depth)
 
-    console.print()
+    console.print(f"[{ACCENT}]{HAWK}[/]")
+    console.print(f"[{ACCENT}]  hunting...[/]\n")
     result = scanner.run(progress=lambda m: console.print(f"[dim]  {m}[/]"))
     console.print()
     print_summary(result)
@@ -147,6 +208,11 @@ def main(argv: list[str] | None = None) -> int:
     written = write_reports(result, args.out)
     for path in written:
         console.print(f"[dim]Report written: {path}[/]")
+
+    if not args.no_dashboard and result.findings:
+        console.print(f"\n[{ACCENT}]Opening interactive dashboard "
+                      "(q to quit)...[/]")
+        run_dashboard(result, console)
 
     if args.fail_on:
         threshold = Severity[args.fail_on.upper()]

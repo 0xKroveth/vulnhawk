@@ -1,16 +1,22 @@
 """A deliberately-vulnerable local HTTP server used as a test fixture.
 
 Runs on 127.0.0.1 so tests exercise the real HTTP path, crawler and checks
-without ever touching an external host.
+without ever touching an external host. Each route models one vulnerability
+class so the corresponding check has something to detect.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
 import pytest
+
+# Seconds the fixture blocks for when it sees a time-based payload. Tests patch
+# the checks' MARGIN below this so detection fires quickly.
+SLEEP_SECONDS = 2.0
 
 
 class VulnHandler(BaseHTTPRequestHandler):
@@ -20,29 +26,68 @@ class VulnHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
+        path = parsed.path
 
-        if parsed.path == "/":
+        if path == "/":
             self._send(200, """
                 <html><body>
                   <a href="/search?q=hello">search</a>
                   <a href="/item?id=1">item</a>
+                  <a href="/file?name=readme.txt">file</a>
+                  <a href="/go?url=/home">go</a>
+                  <a href="/ping?host=localhost">ping</a>
+                  <a href="/user?id=1">user</a>
                   <form action="/login" method="post">
                     <input name="user"><input name="pass">
                   </form>
+                  <form action="/upload" method="post" enctype="multipart/form-data">
+                    <input type="file" name="avatar"><input name="submit">
+                  </form>
                 </body></html>""", set_cookie=True)
-        elif parsed.path == "/search":
-            # Reflected XSS: echoes q without encoding.
+
+        elif path == "/search":  # reflected XSS
             q = qs.get("q", [""])[0]
             self._send(200, f"<html><body>Results for {q}</body></html>")
-        elif parsed.path == "/item":
-            # SQLi: a quote produces a database error.
+
+        elif path == "/item":  # error-based SQLi
             val = qs.get("id", [""])[0]
             if "'" in val:
                 self._send(200, "<html>You have an error in your SQL syntax; near</html>")
             else:
                 self._send(200, "<html>Item 1</html>")
-        elif parsed.path == "/.env":
+
+        elif path == "/file":  # path traversal / LFI
+            name = qs.get("name", [""])[0]
+            if "etc/passwd" in name:
+                self._send(200, "root:x:0:0:root:/root:/bin/bash\n")
+            else:
+                self._send(200, "<html>file contents</html>")
+
+        elif path == "/go":  # open redirect
+            url = qs.get("url", [""])[0]
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.end_headers()
+
+        elif path == "/ping":  # command injection (time-based)
+            host = qs.get("host", [""])[0]
+            if "sleep" in host or "ping -n" in host:
+                time.sleep(SLEEP_SECONDS)
+            self._send(200, f"<html>pinged {host}</html>")
+
+        elif path == "/user":  # blind SQLi (boolean + time)
+            raw = qs.get("id", [""])[0]
+            if any(k in raw for k in ("SLEEP", "pg_sleep", "WAITFOR")):
+                time.sleep(SLEEP_SECONDS)
+                self._send(200, "<html>user profile: full record here padded padded</html>")
+            elif "1=2" in raw or '"1"="2' in raw or "'1'='2" in raw:
+                self._send(200, "<html>no user</html>")  # FALSE: short
+            else:
+                self._send(200, "<html>user profile: full record here padded padded</html>")
+
+        elif path == "/.env":  # info disclosure
             self._send(200, "SECRET_KEY=exposed")
+
         else:
             self._send(404, "not found")
 
