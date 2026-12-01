@@ -71,32 +71,32 @@ pip install requests beautifulsoup4 rich
 
 ## Usage
 
-There are **no command-line arguments**. You configure the scan by editing the
-`CONFIG` section at the top of `vulnhawk.py`, then run it:
-
-```python
-# --- CONFIG (top of vulnhawk.py) ---
-TARGET = "http://localhost:8080"   # the site you are authorized to test
-I_AM_AUTHORIZED = True             # must be True or the scan refuses to run
-ACTIVE = True                      # True = active checks (SQLi, XSS, ...) too
-HEADERS = {}                       # e.g. {"Authorization": "Bearer ..."}
-COOKIES = {}                       # e.g. {"session": "..."}
-```
+There are **no command-line arguments**. Just run it — the tool **asks for the
+target** and for your authorization confirmation at runtime:
 
 ```bash
 python vulnhawk.py
 ```
 
+```
+Target URL: https://localhost:8080
+Confirm you are authorized to test https://localhost:8080. Type 'yes' to continue: yes
+Run active checks (SQLi, XSS, traversal, ...)? [Y/n]: y
+```
+
 Reports are written to `./vulnhawk-report/` as `report.html` and `report.json`,
 and (on a real terminal) an interactive dashboard opens to browse the findings.
+
+Anything else (auth headers/cookies, crawl limits, pacing) is set in the
+`CONFIG` block at the top of `vulnhawk.py`.
 
 ### Configuration options
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
-| `TARGET` | `http://localhost:8080` | The URL to scan (set in the code) |
-| `I_AM_AUTHORIZED` | `False` | Must be `True` to run — the authorization gate |
-| `ACTIVE` | `True` | Enable active checks (SQLi/XSS/traversal/...) |
+| `TARGET` | `""` | Optional default shown at the "Target URL" prompt |
+| `I_AM_AUTHORIZED` | `False` | `True` skips the runtime authorization prompt (automation) |
+| `ACTIVE` | `True` | Default answer to the "run active checks?" prompt |
 | `HEADERS` / `COOKIES` | `{}` | Auth for scanning behind a login |
 | `MAX_PAGES` / `MAX_DEPTH` | `50` / `3` | Crawl limits |
 | `DELAY` / `TIMEOUT` | `0.3` / `10` | Request pacing and timeout |

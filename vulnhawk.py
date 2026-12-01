@@ -22,13 +22,16 @@ from __future__ import annotations
 #  CONFIG  -  edit these values, then run `python vulnhawk.py`
 # ======================================================================
 
-# Target to scan. The URL is set HERE, in the code, not on the command line.
-TARGET = "http://localhost:8080"
+# The tool ASKS for the target when you run it. This value is only an optional
+# default shown at the prompt (press Enter to accept it). Leave "" for no default.
+TARGET = ""
 
-# Confirm you are authorized to test TARGET. The scan refuses to run otherwise.
+# Authorization. By default the tool asks you to confirm at runtime. Set this to
+# True only to skip that prompt in automation (you still must be authorized).
 I_AM_AUTHORIZED = False
 
 # Run active checks (send crafted input: SQLi, XSS, traversal, etc.).
+# The tool also asks this at runtime; this is the default answer.
 # False = passive only (read-only, safe).
 ACTIVE = True
 
@@ -880,30 +883,72 @@ def print_summary(r: ScanResult) -> None:
                   f"({len(r.findings)} findings, {r.requests_sent} requests sent)")
 
 
+def ask_target() -> str | None:
+    """Prompt the operator for the target URL (with the CONFIG value as default)."""
+    default = TARGET.strip()
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = console.input(f"[{ACCENT}]Target URL{suffix}: [/]").strip()
+    except (EOFError, KeyboardInterrupt):
+        return default or None
+    return answer or default or None
+
+
+def ask_authorized(target: Target) -> bool:
+    if I_AM_AUTHORIZED:
+        console.print("[dim]Authorization asserted via CONFIG (I_AM_AUTHORIZED).[/]")
+        return True
+    try:
+        answer = console.input(
+            f"[yellow]Confirm you are authorized to test [bold]{target.base_url}[/]. "
+            "Type 'yes' to continue: [/]"
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("yes", "y", "i am authorized")
+
+
+def ask_active() -> bool:
+    default_label = "Y/n" if ACTIVE else "y/N"
+    try:
+        answer = console.input(
+            f"Run active checks (SQLi, XSS, traversal, ...)? [{default_label}]: "
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return ACTIVE
+    if answer == "":
+        return ACTIVE
+    return answer in ("y", "yes")
+
+
 def main() -> int:
     console.print(f"[bold {ACCENT}]{HAWK}[/]")
     console.print(f"[{ACCENT}]  VulnHawk · web vulnerability scanner · by {AUTHOR}[/]")
     console.print(f"[dim]  {GITHUB}[/]\n")
 
+    raw_target = ask_target()
+    if not raw_target:
+        console.print("[red]No target provided. Aborting.[/]")
+        return 2
     try:
-        target = Target.from_url(TARGET)
+        target = Target.from_url(raw_target)
     except ValueError as e:
-        console.print(f"[red]Invalid TARGET in CONFIG: {e}[/]")
+        console.print(f"[red]Invalid target: {e}[/]")
         return 2
 
-    console.print(f"Target: [bold]{target.base_url}[/]")
-    if not I_AM_AUTHORIZED:
-        console.print("[red]Set I_AM_AUTHORIZED = True in the CONFIG section to confirm "
-                      "you are authorized to test this target. Aborting.[/]")
+    if not ask_authorized(target):
+        console.print("[red]Authorization not confirmed. Aborting.[/]")
         return 1
+
+    active = ask_active()
 
     client = HttpClient()
     if HEADERS or COOKIES:
         console.print(f"[dim]Authenticated scan: {len(HEADERS)} header(s), "
                       f"{len(COOKIES)} cookie(s).[/]")
-    checks = PASSIVE + ACTIVE_CHECKS if ACTIVE else PASSIVE
+    checks = PASSIVE + ACTIVE_CHECKS if active else PASSIVE
 
-    console.print(f"[{ACCENT}]  hunting...[/]\n")
+    console.print(f"\n[{ACCENT}]  hunting...[/]\n")
     result = scan(client, target, checks)
     console.print()
     print_summary(result)
