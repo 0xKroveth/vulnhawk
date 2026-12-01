@@ -7,9 +7,12 @@ class so the corresponding check has something to detect.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import pytest
@@ -109,3 +112,15 @@ def live_server():
     host, port = server.server_address
     yield f"http://{host}:{port}"
     server.shutdown()
+
+
+@pytest.fixture(scope="session")
+def vh():
+    """Load the single-file tool as an importable module named 'vh'."""
+    path = Path(__file__).resolve().parent.parent / "vulnhawk.py"
+    spec = importlib.util.spec_from_file_location("vh", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["vh"] = module      # needed so dataclasses resolve __module__
+    spec.loader.exec_module(module)
+    module.DELAY = 0.0              # no throttling in tests
+    return module

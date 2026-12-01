@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vulnhawk"
-version = "0.1.0"
-description = "Educational web vulnerability scanner for authorized testing."
+version = "0.2.0"
+description = "Single-file web vulnerability scanner for authorized testing."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -25,11 +25,5 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
-[project.scripts]
-vulnhawk = "vulnhawk.cli:main"
-
-[tool.setuptools.packages.find]
-include = ["vulnhawk*"]
-
-[tool.setuptools.package-data]
-vulnhawk = ["report/template.html"]
+[tool.setuptools]
+py-modules = ["vulnhawk"]

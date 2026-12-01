@@ -36,21 +36,21 @@ GitHub: https://github.com/0xKroveth
 After a scan, VulnHawk opens a full-screen terminal dashboard (built on `rich`,
 no extra dependency) to browse findings: arrow keys to move, `Enter` to expand
 details, `1`–`5` to filter by severity, `a` for all, `q` to quit. It is skipped
-automatically when output is piped or not a TTY, and with `--no-dashboard`.
+automatically when output is piped or not a TTY, or by setting `DASHBOARD = False`.
 
 ### Authenticated scanning
 
-Point the scanner at pages behind a login with custom headers/cookies:
+Scan pages behind a login by setting `HEADERS` / `COOKIES` in the CONFIG section:
 
-```bash
-vulnhawk https://app.example --auth-bearer "$TOKEN"
-vulnhawk https://app.example --header "X-API-Key: abc" --cookie "session=xyz"
+```python
+HEADERS = {"Authorization": "Bearer eyJ..."}
+COOKIES = {"session": "abc123"}
 ```
 
 Safety is built in, not bolted on:
 
-- **Authorization gate** — nothing is sent until you confirm you are authorized
-  (interactive prompt, or `--i-am-authorized` for CI).
+- **Authorization gate** — nothing is sent until you set `I_AM_AUTHORIZED = True`,
+  confirming you are authorized to test the target.
 - **Scope lock** — every request is checked against the target host; the scanner
   never follows a link off-site.
 - **Rate limiting** — a configurable delay between requests (`--delay`).
@@ -59,65 +59,63 @@ Safety is built in, not bolted on:
 
 ## Install
 
+VulnHawk is a **single file**: `vulnhawk.py`. Just grab it and install the three
+dependencies.
+
 ```bash
 git clone https://github.com/0xKroveth/vulnhawk.git
 cd vulnhawk
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
+pip install requests beautifulsoup4 rich
 ```
 
 ## Usage
 
+There are **no command-line arguments**. You configure the scan by editing the
+`CONFIG` section at the top of `vulnhawk.py`, then run it:
+
+```python
+# --- CONFIG (top of vulnhawk.py) ---
+TARGET = "http://localhost:8080"   # the site you are authorized to test
+I_AM_AUTHORIZED = True             # must be True or the scan refuses to run
+ACTIVE = True                      # True = active checks (SQLi, XSS, ...) too
+HEADERS = {}                       # e.g. {"Authorization": "Bearer ..."}
+COOKIES = {}                       # e.g. {"session": "..."}
+```
+
 ```bash
-# Passive checks only (safe, read-only)
-vulnhawk http://localhost:8080
-
-# Add active checks (sends crafted input to parameters)
-vulnhawk http://localhost:8080 --active
-
-# Run a single check
-vulnhawk http://localhost:8080 --only security-headers
-
-# CI mode: assert authorization, fail the build on High+ findings
-vulnhawk http://localhost:8080 --active --i-am-authorized --fail-on high --no-dashboard
+python vulnhawk.py
 ```
 
-Reports are written to `./vulnhawk-report/` as `report.html` and `report.json`.
+Reports are written to `./vulnhawk-report/` as `report.html` and `report.json`,
+and (on a real terminal) an interactive dashboard opens to browse the findings.
 
-### Useful flags
+### Configuration options
 
-| Flag | Default | Purpose |
-|------|---------|---------|
-| `--active` | off | Enable SQLi/XSS checks |
-| `--only CHECK` | — | Run only named check(s), repeatable |
-| `--max-pages N` | 50 | Crawl page cap |
-| `--max-depth N` | 3 | Crawl depth cap |
-| `--delay S` | 0.3 | Seconds between requests |
-| `--insecure` | off | Skip TLS verification |
-| `--header "N: V"` | — | Extra request header, repeatable (auth) |
-| `--cookie "n=v"` | — | Request cookie, repeatable (auth) |
-| `--auth-bearer TOKEN` | — | Shortcut for a Bearer Authorization header |
-| `--no-dashboard` | off | Skip the interactive dashboard |
-| `--fail-on SEV` | — | Non-zero exit at/above severity (CI gate) |
+| Setting | Default | Purpose |
+|---------|---------|---------|
+| `TARGET` | `http://localhost:8080` | The URL to scan (set in the code) |
+| `I_AM_AUTHORIZED` | `False` | Must be `True` to run — the authorization gate |
+| `ACTIVE` | `True` | Enable active checks (SQLi/XSS/traversal/...) |
+| `HEADERS` / `COOKIES` | `{}` | Auth for scanning behind a login |
+| `MAX_PAGES` / `MAX_DEPTH` | `50` / `3` | Crawl limits |
+| `DELAY` / `TIMEOUT` | `0.3` / `10` | Request pacing and timeout |
+| `VERIFY_TLS` | `True` | Verify TLS certificates |
+| `OUT_DIR` | `vulnhawk-report` | Where reports are written |
+| `DASHBOARD` | `True` | Open the interactive terminal dashboard |
 
-## Architecture
+## How it works
 
-```
-vulnhawk/
-├── core/       target + scope, HTTP client, crawler, scanner, finding model
-├── checks/     one module per check, registered in registry.py
-├── report/     JSON + HTML rendering + interactive terminal dashboard
-└── cli.py      argument parsing and the authorization gate
-```
-
-Each check extends `checks.base.Check` and yields `Finding` objects — adding a
-new check is a single file plus one line in the registry.
+`vulnhawk.py` is organised in clear sections: the finding model, target/scope
+enforcement, a rate-limited HTTP client, the crawler, one class per check, the
+scan engine, the JSON/HTML reporters, and the interactive dashboard. Each check
+is a small class that yields `Finding` objects, so adding one is a few lines.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest            # spins up a local vulnerable server and scans it end-to-end
+pytest            # loads vulnhawk.py and scans a local vulnerable server
 ```
 
 The test suite runs a deliberately-vulnerable HTTP server on localhost, so every
